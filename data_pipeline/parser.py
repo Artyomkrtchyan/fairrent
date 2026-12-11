@@ -17,6 +17,7 @@ def create_listing_schema() -> Dict[str, Any]:
         "price": None,
         "currency": None,
         "period": "month",
+        "transaction_type": None,
         "lat": None,
         "lon": None,
         "coordinate_source": None,
@@ -74,6 +75,15 @@ _MAPS_RE = re.compile(r"[?&@](?:ll=|q=)?(-?\d{1,2}\.\d{3,}),\s*(-?\d{1,3}\.\d{3,
 def extract_coordinates_with_source(
     soup: BeautifulSoup, html_content: str
 ) -> Tuple[Optional[float], Optional[float], Optional[str]]:
+    # Verified in a browser-saved item page: the item's map initialization,
+    # rather than unrelated nearby-listing markers in the rendered map.
+    for script in soup.find_all("script", src=False):
+        match = re.search(
+            r'\bpl1\.init\(\s*["\']poiMap["\']\s*,\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)',
+            script.get_text(),
+        )
+        if match:
+            return float(match[1]), float(match[2]), "list.am:inline-map-init"
     # 1. data-lat / data-lng attributes on any element
     el = soup.find(attrs={"data-lat": True})
     if el is not None:
@@ -140,8 +150,27 @@ def extract_address(soup: BeautifulSoup) -> Optional[str]:
 
 
 def extract_images(soup: BeautifulSoup) -> list[str]:
-    """Collect explicit listing image URLs, preferring the page's OpenGraph image."""
+    """Collect the listing gallery, falling back to social metadata."""
     urls = []
+    for script in soup.find_all("script"):
+        match = re.search(
+            r"""po\d+\.init\(\s*['"]#po\d+['"]\s*,\s*\{\s*img\s*:\s*(\[[^\]]*\])""",
+            script.get_text(),
+        )
+        if not match:
+            continue
+        try:
+            gallery = json.loads(match[1])
+        except ValueError:
+            continue
+        for value in gallery:
+            if not isinstance(value, str):
+                continue
+            url = "https:" + value if value.startswith("//") else value
+            if url.startswith("https://img.list.am/f/") and url not in urls:
+                urls.append(url)
+    if urls:
+        return urls
     for meta in soup.find_all("meta", attrs={"property": re.compile(r"^og:image$", re.I)}):
         value = meta.get("content")
         if value and value.strip() and value.strip() not in urls:
@@ -166,15 +195,26 @@ def parse_listing_html(html_content: str, external_id: str) -> Dict[str, Any]:
     listing["external_id"] = external_id
 
     try:
-        title_el = soup.find("h1", class_="pTitle") or soup.find("div", class_="header")
+        title_el = (soup.select_one('h1[itemprop="name"]')
+                    or soup.find("h1", class_="pTitle") or soup.find("div", class_="header"))
         if title_el:
             listing["title"] = title_el.get_text(strip=True)
 
-        price_el = soup.find("span", class_="pPrice") or soup.find("div", class_="price")
+        price_el = (soup.select_one('[itemprop="offers"] [itemprop="price"]')
+                    or soup.find("span", class_="pPrice") or soup.find("div", class_="price"))
         if price_el:
             price_text = price_el.get_text()
             listing["price_usd"], listing["price_amd"] = parse_price(price_text)
             listing["price"], listing["currency"], listing["period"] = parse_price_text(price_text)
+
+        # A sale is not a monthly rent. Do not calculate rental equivalents.
+        page_title = soup.title.get_text() if soup.title else ""
+        if "Բնակարանների երկարաժամկետ վարձակալություն" in page_title:
+            listing["transaction_type"] = "rent"
+        if "Բնակարանների վաճառք" in page_title:
+            listing["transaction_type"] = "sale"
+            listing["period"] = "sale"
+            listing["price_usd"] = listing["price_amd"] = None
 
         listing["lat"], listing["lon"], listing["coordinate_source"] = extract_coordinates_with_source(
             soup, html_content
@@ -184,6 +224,10 @@ def parse_listing_html(html_content: str, external_id: str) -> Dict[str, Any]:
             listing["coordinate_confidence"] = "approximate"
         listing["district"], listing["district_source"] = extract_district(soup)
         listing["address_raw"] = extract_address(soup)
+        if not listing["address_raw"]:
+            address = soup.select_one('#poi-map-anchor')
+            if address:
+                listing["address_raw"] = address.get_text(" ", strip=True)
         listing["images"] = extract_images(soup)
 
         # Parameters block (Floor, Rooms, Area, ...). Anything not found stays None.
@@ -207,7 +251,21 @@ def parse_listing_html(html_content: str, external_id: str) -> Dict[str, Any]:
                 if area_match:
                     listing["area_sqm"] = float(area_match.group(1))
 
-        desc_el = soup.find("div", class_="pDesc")
+        # Current layout identifies attribute types with icon filenames.
+        for attribute in soup.select('.at3'):
+            icon = attribute.select_one('.attr-icon')
+            value = attribute.select_one('.attr-value')
+            if icon is None or value is None:
+                continue
+            match = re.search(r'/post/(floor_area|floor|floors_in_building|number_of_rooms)\.png',
+                              icon.get('style', ''))
+            number = re.search(r'\d+(?:\.\d+)?', value.get_text(" ", strip=True))
+            if match and number:
+                field = {'floor_area': 'area_sqm', 'floor': 'floor',
+                         'floors_in_building': 'total_floors', 'number_of_rooms': 'rooms_count'}[match[1]]
+                listing[field] = _number(number[0])
+
+        desc_el = soup.select_one('[data-testid="post-view-description"]') or soup.find("div", class_="pDesc")
         if desc_el:
             listing["description"] = desc_el.get_text(strip=True)
 

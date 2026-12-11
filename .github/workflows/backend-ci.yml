@@ -179,7 +179,7 @@ jobs:
 
   d08-browser-smoke:
     name: D08 Chromium browser smoke
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6

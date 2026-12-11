@@ -53,7 +53,8 @@ def extract_listing_urls(index_html: str, base_url: str) -> List[str]:
 
 _BLOCK_RE = re.compile(
     r"captcha|access denied|forbidden|are you (?:a )?(?:human|robot)|unusual traffic|"
-    r"verify (?:that )?you are|just a moment|attention required|too many requests|rate limit",
+    r"verify (?:that )?you are|just a moment|attention required|too many requests|rate limit|"
+    r"performing security verification|verifies you are not a bot",
     re.I,
 )
 
