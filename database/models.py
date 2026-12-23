@@ -125,6 +125,8 @@ class Listing(Base):
     total_floors = Column(Integer)
     building_type = Column(String)
     description = Column(Text)
+    # Source image URLs. NULL means the source did not provide image data.
+    images = Column(JSON)
     raw_data = Column(JSON)
 
     # Lifecycle

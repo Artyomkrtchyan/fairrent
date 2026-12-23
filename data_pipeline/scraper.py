@@ -293,6 +293,11 @@ class ListingPipeline:
             total_floors = _optional_number(raw_item.get("total_floors"), minimum=1, integer=True)
             if floor is not None and total_floors is not None and floor > total_floors:
                 floor = total_floors = None  # contradictory -> unknown rather than wrong
+            images = raw_item.get("images")
+            if images is not None:
+                if not isinstance(images, list) or any(not isinstance(image, str) for image in images):
+                    raise ValueError("images must be an array of strings or null")
+                images = [image.strip() for image in images if image.strip()]
             checked = {"area_sqm": area, "rooms_count": rooms, "floor": floor, "total_floors": total_floors}
             # Values the source supplied but we refused (non-integral rooms, contradictions, ...):
             rejected = {k: raw_item.get(k) for k, v in checked.items()
@@ -318,6 +323,7 @@ class ListingPipeline:
                 "rooms_count": rooms,
                 "floor": floor,
                 "total_floors": total_floors,
+                "images": images,
             }
             # Explicit list so the API/analysts can tell "unknown" from a real value.
             cleaned["missing_fields"] = sorted(
