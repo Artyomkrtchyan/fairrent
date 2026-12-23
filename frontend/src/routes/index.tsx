@@ -461,10 +461,12 @@ function ListingCard({ listing }: { listing: Listing }) {
             <ListingRent listing={listing} suffix="/ month" />
           </p>
 
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <span className={`rounded-full px-3 py-1 text-xs font-semibold ${priceColors[status]}`}>
-              {priceLabels[status]}
-            </span>
+          <div className="mt-3 flex flex-wrap items-center gap-2 empty:hidden">
+            {status !== "insufficient_data" && (
+              <span className={`rounded-full px-3 py-1 text-xs font-semibold ${priceColors[status]}`}>
+                {priceLabels[status]}
+              </span>
+            )}
 
             {listing.status === "inactive" && (
               <span className="rounded-full border px-3 py-1 text-xs">Inactive</span>
