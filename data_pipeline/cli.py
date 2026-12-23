@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 
 import click
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
@@ -11,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from .config import DEFAULT_SOURCE_NAME, DEFAULT_SOURCE_URL, get_database_url
 from .ingestion import finish_run, start_run
 from .loader import process_scraped_item
+from database.models import Listing, PriceObservation
 from .normalizer import normalize_price
 from .scraper import ListingPipeline
 
@@ -201,6 +202,91 @@ def import_file(path, source_name):
         _summary(run_row, saved, len(pipeline.quarantine_log))
     finally:
         session.close()
+        pipeline.close()
+
+
+@cli.command("replace-files")
+@click.argument("paths", nargs=-1, required=True,
+                type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def replace_files(paths):
+    """Import one or more JSON files as list.am, then remove older list.am IDs absent from them.
+
+    Existing IDs are upserted, preserving their price history. Old IDs are pruned only after
+    every input record validates and every import succeeds. Other sources are untouched.
+    """
+    source_name = "list.am"
+    pipeline = ListingPipeline(delay=0)
+    session = None
+    try:
+        records = []
+        for path in paths:
+            records.extend(load_records(str(path)))
+
+        # Validate the full replacement set before writing anything to the database.
+        ids = set()
+        for record in records:
+            validated = pipeline.parse_and_validate_record(record)
+            if validated is None:
+                continue
+            external_id = validated["id"]
+            if external_id in ids:
+                raise click.ClickException(
+                    f"Duplicate list.am listing ID {external_id} across the input files.")
+            ids.add(external_id)
+            try:
+                normalize_price(validated["price"], validated["currency"], validated["period"],
+                                includes_utilities=validated.get("utilities_included"))
+            except ValueError as exc:
+                pipeline.quarantine(record, str(exc))
+
+        if pipeline.quarantine_log:
+            raise click.ClickException(
+                f"Preflight rejected {len(pipeline.quarantine_log)} record(s); database was not changed."
+            )
+        if not ids:
+            raise click.ClickException("Input files contain no valid listings; database was not changed.")
+
+        session_factory = get_session_factory()
+        session = session_factory()
+        run_row = start_run(session, source_name, {
+            "files": [str(path) for path in paths], "replace_missing_source_ids": True})
+        saved = ingest(records, pipeline, session, source_name, run_id=run_row.id)
+        if saved != len(ids) or pipeline.quarantine_log:
+            finish_run(session, run_row, crawl_complete=None, stats={
+                "listings_seen": len(records), "listings_saved": saved,
+                "listings_quarantined": len(pipeline.quarantine_log)})
+            raise click.ClickException(
+                f"Imported {saved}/{len(ids)} listings; old listings were not removed. "
+                "Fix the import error and rerun the same command."
+            )
+
+        stale_ids = select(Listing.id).where(
+            Listing.source == source_name,
+            Listing.external_id.not_in(ids),
+        )
+        deleted_history = session.query(PriceObservation).filter(
+            PriceObservation.listing_id.in_(stale_ids)
+        ).delete(synchronize_session=False)
+        deleted_listings = session.query(Listing).filter(
+            Listing.source == source_name,
+            Listing.external_id.not_in(ids),
+        ).delete(synchronize_session=False)
+        session.commit()
+        finish_run(session, run_row, crawl_complete=None, stats={
+            "listings_seen": len(records), "listings_saved": saved})
+        click.echo(f"Imported/updated {saved} list.am listings.")
+        click.echo(f"Removed {deleted_listings} old list.am listings and "
+                   f"{deleted_history} linked price-history rows absent from the files.")
+        click.echo("Other sources and property rows were left unchanged.")
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        if session is not None:
+            session.rollback()
+        raise click.ClickException(f"Replacement import failed: {exc!r}") from exc
+    finally:
+        if session is not None:
+            session.close()
         pipeline.close()
 
 
